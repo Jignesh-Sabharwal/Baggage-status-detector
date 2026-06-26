@@ -11,12 +11,15 @@ import sys
 def movingAverage(curve, radius):
     # The total size of the smoothing window is the radius on both sides plus the center point
     window_size = 2 * radius + 1
-    # Define the mathematical filter (a flat 1D array where all weights are equal and sum to 1)
-    f = np.ones(window_size)/window_size
+    # Gaussian kernel: nearby frames get more weight than distant ones
+    # This preserves intentional pans while still removing high-frequency jitter
+    x = np.arange(window_size) - radius
+    kernel = np.exp(-0.5 * (x / (radius / 3.0)) ** 2)
+    kernel /= kernel.sum()
     # Add padding to the boundaries of the curve so the convolution doesn't crash at the edges
     curve_pad = np.pad(curve, (radius, radius), 'edge')
-    # Apply convolution (sliding the filter window across the curve to calculate local averages)
-    curve_smoothed = np.convolve(curve_pad, f, mode='same')
+    # Apply convolution (sliding the Gaussian window across the curve)
+    curve_smoothed = np.convolve(curve_pad, kernel, mode='same')
     # Remove the artificial padding we added earlier to restore the original array length
     curve_smoothed = curve_smoothed[radius:-radius]
     return curve_smoothed
@@ -32,12 +35,12 @@ def smooth(trajectory, smoothing_radius):
     return smoothed_trajectory
 
 # Function to zoom into the video slightly to hide black borders caused by moving the frame to stabilize it
-def fixBorder(frame):
+def fixBorder(frame, scale=1.04):
     # Get the dimensions of the frame
     s = frame.shape
-    # Create a rotation matrix that rotates by 0 degrees but scales/zooms the image by 4% (1.04)
-    # The center of the zoom is exactly the middle of the frame
-    T = cv2.getRotationMatrix2D((s[1]/2, s[0]/2), 0, 1.04)
+    # Create a rotation matrix that rotates by 0 degrees but scales/zooms the image
+    # The scale factor is now adaptive based on actual displacement (see crop_scale)
+    T = cv2.getRotationMatrix2D((s[1]/2, s[0]/2), 0, scale)
     # Apply the warp affine transformation to stretch the image
     frame = cv2.warpAffine(frame, T, (s[1], s[0]))
     return frame
@@ -70,18 +73,38 @@ def stabilize_video(input_path, output_path, smoothing_radius=50):
     # Convert the first frame to grayscale (Optical flow requires grayscale, not color)
     prev_gray = cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY)
     
+    # Create a background subtractor to identify moving regions (suitcases, people)
+    # Features on moving objects contaminate the camera motion estimate, causing phantom wobble
+    bg_sub = cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=50, detectShadows=False)
+    # Seed the background model with the first frame
+    fg_mask = bg_sub.apply(prev_gray)
+    
     # Create a giant array of zeros to store the raw frame-to-frame shifts (dx, dy, da)
     # It has n_frames-1 rows because the first frame is the baseline (0 shift)
     transforms = np.zeros((n_frames-1, 3), np.float32) 
 
     # Loop through the video to calculate how much the camera moved between each frame
-    for i in range(n_frames-2):
-        # Find strong corners/features in the previous grayscale frame that are easy to track
+    for i in range(n_frames-1):
+        # Build a mask of static regions by inverting the dilated foreground mask
+        # This prevents features on moving suitcases from contaminating the camera motion estimate
+        dilated_fg = cv2.dilate(fg_mask, np.ones((31, 31), np.uint8), iterations=2)
+        static_mask = cv2.bitwise_not(dilated_fg)
+        
+        # Find features ONLY on the static background (walls, floor, railings)
         prev_pts = cv2.goodFeaturesToTrack(prev_gray,
-                                         maxCorners=200,    # Track up to 200 points
-                                         qualityLevel=0.01, # Minimal quality threshold
-                                         minDistance=30,    # Points must be at least 30 pixels apart
-                                         blockSize=3)
+                                         maxCorners=200,
+                                         qualityLevel=0.01,
+                                         minDistance=30,
+                                         blockSize=3,
+                                         mask=static_mask)
+        
+        # Fallback: if the mask was too aggressive and killed all features, retry without mask
+        if prev_pts is None or len(prev_pts) < 4:
+            prev_pts = cv2.goodFeaturesToTrack(prev_gray,
+                                             maxCorners=200,
+                                             qualityLevel=0.01,
+                                             minDistance=30,
+                                             blockSize=3)
         
         # Read the next sequential frame
         success, curr = cap.read()
@@ -90,18 +113,32 @@ def stabilize_video(input_path, output_path, smoothing_radius=50):
             break
         
         # Convert the current frame to grayscale
-        curr_gray = cv2.cvtColor(curr, cv2.COLOR_BGR2GRAY) 
+        curr_gray = cv2.cvtColor(curr, cv2.COLOR_BGR2GRAY)
+        # Update the background model with the current frame for the next iteration's mask
+        fg_mask = bg_sub.apply(curr_gray)
 
-        # Use Lucas-Kanade Optical Flow to figure out exactly where the points from prev_gray moved to in curr_gray
-        curr_pts, status, err = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, prev_pts, None) 
+        # If no features could be found at all, assume zero camera motion for this frame
+        if prev_pts is None or len(prev_pts) < 3:
+            transforms[i] = [0, 0, 0]
+            prev_gray = curr_gray
+            if i % 100 == 0:
+                print(f"Analyzing frame {i}/{n_frames} - no features found")
+            continue
 
-        # Ensure the number of tracked points in the output perfectly matches the input
-        assert prev_pts.shape == curr_pts.shape 
+        # Use Lucas-Kanade Optical Flow to figure out exactly where the points moved
+        curr_pts, status, err = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, prev_pts, None)
 
-        # Filter out points that the optical flow algorithm lost track of (status == 1 means success)
-        idx = np.where(status==1)[0]
-        prev_pts = prev_pts[idx]
-        curr_pts = curr_pts[idx]
+        # Filter points: keep only successfully tracked AND low-error points
+        # The err array was previously ignored — bad tracks degraded motion estimates
+        good = (status.flatten() == 1) & (err.flatten() < 12.0)
+        prev_pts = prev_pts[good]
+        curr_pts = curr_pts[good]
+
+        # If too few reliable points survived filtering, assume zero motion
+        if len(prev_pts) < 3:
+            transforms[i] = [0, 0, 0]
+            prev_gray = curr_gray
+            continue
 
         # Calculate a rigid transformation matrix (shift + rotation) that best explains the point movement
         m, inliers = cv2.estimateAffinePartial2D(prev_pts, curr_pts)
@@ -143,12 +180,20 @@ def stabilize_video(input_path, output_path, smoothing_radius=50):
     # Apply that corrective difference back to the individual frame shifts
     transforms_smooth = transforms + difference
     
+    # Calculate adaptive crop scale based on actual maximum displacement
+    # Instead of a fixed 4% zoom, scale proportionally to how much correction was needed
+    max_dx = np.max(np.abs(transforms_smooth[:, 0]))
+    max_dy = np.max(np.abs(transforms_smooth[:, 1]))
+    crop_scale = 1.0 + max(max_dx / width, max_dy / height) * 2.5
+    crop_scale = float(np.clip(crop_scale, 1.02, 1.15))  # Between 2% and 15%
+    print(f"Adaptive crop scale: {crop_scale:.4f}")
+    
     print("Applying smoothing to frames...")
     # Reset the video reader back to frame 0 so we can process the video a second time
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
     
     # Loop through the video a second time to actually warp the images
-    for i in range(n_frames-2):
+    for i in range(n_frames-1):
         # Read the frame
         success, frame = cap.read()
         if not success:
@@ -172,7 +217,7 @@ def stabilize_video(input_path, output_path, smoothing_radius=50):
         frame_stabilized = cv2.warpAffine(frame, m, (width,height))
 
         # Zoom in slightly so we don't see the black empty borders created by shifting the frame
-        frame_stabilized = fixBorder(frame_stabilized)
+        frame_stabilized = fixBorder(frame_stabilized, crop_scale)
 
         # Write the perfectly stabilized frame to the output video file
         out.write(frame_stabilized)

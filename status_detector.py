@@ -9,8 +9,10 @@ import argparse
 import math
 # Import os for operating system interactions (like extracting filenames)
 import os
-# Import deque for creating fixed-size sliding windows (used for smoothing/debouncing statuses)
-from collections import deque
+# Import json for saving/loading ROI polygon coordinates between runs
+import json
+# Import deque and Counter for sliding windows and majority-vote status smoothing
+from collections import deque, Counter
 
 # Helper function to calculate the Euclidean distance between two points
 def distance(p1, p2):
@@ -221,6 +223,8 @@ def run_status_detector(video_path, min_area=800, max_area=25000, max_distance=6
     recent_arrivals = deque(maxlen=int(fps * 3))
     # Fixed-size queue storing a 1 or 0 for recent object departures (holds 3 seconds of data)
     recent_departures = deque(maxlen=int(fps * 3))
+    # Sliding window for status smoothing — majority vote over 1 second prevents flicker
+    status_history = deque(maxlen=max(1, int(fps * 1.0)))
 
     # Event logging setup: create output directories and initialize the CSV file
     video_name = os.path.splitext(os.path.basename(video_path))[0]
@@ -252,10 +256,23 @@ def run_status_detector(video_path, min_area=800, max_area=25000, max_distance=6
             
         # On the very first frame, we pause to let the user set up the parameters
         if frame_count == 0:
-            # Call our interactive UI function so the user can draw the ROI
-            roi_poly = select_belt_roi(frame)
+            # Try to load a previously saved ROI from disk
+            roi_file = os.path.join(event_dir, "roi.json")
+            if os.path.exists(roi_file):
+                with open(roi_file, 'r') as rf:
+                    roi_poly = np.array(json.load(rf), dtype=np.int32)
+                print(f"Loaded saved ROI from {roi_file} ({len(roi_poly)} points)")
+                print(f"  (Delete {roi_file} to redraw)")
+            else:
+                # Call our interactive UI function so the user can draw the ROI
+                roi_poly = select_belt_roi(frame)
+                # Save the ROI for future runs so we don't have to redraw every time
+                if roi_poly is not None:
+                    with open(roi_file, 'w') as rf:
+                        json.dump(roi_poly.tolist(), rf)
+                    print(f"Saved ROI to {roi_file}")
             
-            # If the user successfully drew a polygon...
+            # If a valid polygon exists (loaded or drawn)...
             if roi_poly is not None:
                 # Create an all-black mask with the same dimensions as the frame
                 roi_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
@@ -263,7 +280,7 @@ def run_status_detector(video_path, min_area=800, max_area=25000, max_distance=6
                 cv2.fillPoly(roi_mask, [roi_poly], 255)
                 # Store the polygon coordinates for math calculations later
                 roi_coords = roi_poly
-                print(f"ROI polygon selected with {len(roi_poly)} points.")
+                print(f"ROI polygon active with {len(roi_poly)} points.")
             else:
                 # If they cancelled or skipped, we leave roi_mask as None
                 print("No ROI selected — using full frame.")
@@ -402,25 +419,35 @@ def run_status_detector(video_path, min_area=800, max_area=25000, max_distance=6
         total_dy = 0
         # Counter for objects that are actively moving
         moving_count = 0
+        # Flags to prevent double-appending to the rolling arrival/departure windows
+        arrival_logged = False
+        departure_logged = False
         
-        # Iterate through every object we were tracking in the previous frame
+        # ── Global Cost-Matrix Matching ──────────────────────────────────────────
+        # Build distance pairs between ALL tracked objects and ALL new detections
+        # Then assign globally by closest pair — prevents ID swaps when suitcases are near each other
+        costs = []
         for obj_id, obj in tracked_objects.items():
-            best_match = None
-            best_dist = float('inf')
-            
-            # Compare this historical object to every newly detected blob in the current frame
             for i, (cx, cy, bbox) in enumerate(current_detections):
-                # If this blob was already claimed by another historical object, skip it
-                if i in used_detections:
-                    continue
-                # Calculate the distance between the old location and the new blob's location
                 dist = distance(obj.centroids[-1], (cx, cy))
-                
-                # If the distance is small enough (it didn't teleport), and it's the closest one yet...
-                if dist < max_distance and dist < best_dist:
-                    best_match = i
-                    best_dist = dist
-                    
+                if dist < max_distance:
+                    costs.append((dist, obj_id, i))
+        # Sort globally by distance — closest pairs get priority
+        costs.sort()
+        assignments = {}  # obj_id → detection_index
+        _matched_objs = set()
+        _matched_dets = set()
+        for d, oid, didx in costs:
+            if oid not in _matched_objs and didx not in _matched_dets:
+                assignments[oid] = didx
+                _matched_objs.add(oid)
+                _matched_dets.add(didx)
+        
+        # Process each tracked object using the pre-computed global assignment
+        for obj_id, obj in tracked_objects.items():
+            # Look up this object's assigned detection from the global cost matrix
+            best_match = assignments.get(obj_id)
+            
             # If we successfully matched the old object to a blob in the current frame...
             if best_match is not None:
                 # Extract the data for the matched blob
@@ -439,19 +466,34 @@ def run_status_detector(video_path, min_area=800, max_area=25000, max_distance=6
                 # Save the updated object back to the dictionary for the next frame
                 new_tracked_objects[obj_id] = obj
                 
-                # Calculate the total X and Y distance the object has moved since it first appeared
-                dx = obj.centroids[-1][0] - obj.centroids[0][0]
-                dy = obj.centroids[-1][1] - obj.centroids[0][1]
+                # Calculate total displacement for object confirmation (uses full trajectory)
+                total_dx = obj.centroids[-1][0] - obj.centroids[0][0]
+                total_dy_obj = obj.centroids[-1][1] - obj.centroids[0][1]
                 # Use Pythagorean theorem to find the total linear distance traveled
-                dist_moved = math.sqrt(dx**2 + dy**2)
+                dist_moved = math.sqrt(total_dx**2 + total_dy_obj**2)
                 
-                # Calculate the angle of the trajectory vector using trigonometry (atan2)
-                move_angle = math.degrees(math.atan2(dy, dx))
+                # Use RECENT movement (last 10 frames) for direction — reacts to current belt state
+                # instead of being anchored to the stale first-appearance position
+                lookback = min(10, len(obj.centroids))
+                recent_dx = obj.centroids[-1][0] - obj.centroids[-lookback][0]
+                recent_dy = obj.centroids[-1][1] - obj.centroids[-lookback][1]
+                
+                # Calculate the angle of the RECENT trajectory for belt direction filtering
+                move_angle = math.degrees(math.atan2(recent_dy, recent_dx))
                 if move_angle < 0:
                     move_angle += 360
                     
-                # We assume the object is moving along the belt for now
-                is_moving_along_belt = True
+                # Belt angle direction filter — rejects objects not moving along the belt axis
+                # Checks both forward and reverse belt direction (same axis, opposite vectors)
+                if belt_angle is not None:
+                    angle_diff = min(abs(move_angle - belt_angle),
+                                     360 - abs(move_angle - belt_angle))
+                    reverse_angle = (belt_angle + 180) % 360
+                    angle_diff_rev = min(abs(move_angle - reverse_angle),
+                                         360 - abs(move_angle - reverse_angle))
+                    is_moving_along_belt = min(angle_diff, angle_diff_rev) <= angle_threshold
+                else:
+                    is_moving_along_belt = True
                 
                 # If the object has been tracked for enough consecutive frames to be trusted...
                 if obj.frames_visible >= CONFIRM_FRAMES:
@@ -462,13 +504,14 @@ def run_status_detector(video_path, min_area=800, max_area=25000, max_distance=6
                         # We use Green to outline confirmed moving objects
                         color = (0, 255, 0)
 
-                        # Accumulate its Y-movement to help calculate global belt direction
-                        total_dy += dy
+                        # Accumulate RECENT Y-movement for global belt direction calculation
+                        total_dy += recent_dy
                         moving_count += 1
 
                         # If we haven't officially logged this as a new arrival yet, do it now
                         if not obj.reported:
                             recent_arrivals.append(1)
+                            arrival_logged = True
                             obj.reported = True
                     # If it moved, but in the wrong direction (was disabled earlier, so this is unused)
                     elif dist_moved >= 15 and not is_moving_along_belt:
@@ -505,6 +548,7 @@ def run_status_detector(video_path, min_area=800, max_area=25000, max_distance=6
                 elif obj.reported and not obj.finished:
                     # Log a departure
                     recent_departures.append(1)
+                    departure_logged = True
                     # Mark it finished so we don't log it again
                     obj.finished = True
                     
@@ -521,29 +565,24 @@ def run_status_detector(video_path, min_area=800, max_area=25000, max_distance=6
         # Overwrite the old dictionary with the newly updated one for the next loop iteration
         tracked_objects = new_tracked_objects
         
-        # Maintain the fixed-size rolling queues. Append a 0 if nothing happened this frame.
-        if len(recent_arrivals) < fps * 3:
+        # Append a 0 to rolling windows only if no arrival/departure was logged this frame
+        # The deque's maxlen handles auto-eviction, so no manual popleft is needed
+        if not arrival_logged:
             recent_arrivals.append(0)
-        else:
-            recent_arrivals.popleft()
-            recent_arrivals.append(0)
-            
-        if len(recent_departures) < fps * 3:
-            recent_departures.append(0)
-        else:
-            recent_departures.popleft()
+        if not departure_logged:
             recent_departures.append(0)
 
         # ── Global Status Logic ──────────────────────────────────────────────────
-        # If there are no moving suitcases on the screen...
+        # First compute the raw (unsmoothed) status for this frame
         if active_confirmed == 0 or moving_count == 0:
             # Increment the debounce counter (wait a moment before declaring it dead)
             idle_debounce_counter += 1
             # If the belt has been empty for 2 full seconds...
             if idle_debounce_counter > fps * 2:
-                # Declare the belt IDLE
-                status = "IDLE"
-                status_color = (150, 150, 150)  # gray
+                raw_status = "IDLE"
+            else:
+                # Hold previous status during the debounce window
+                raw_status = status
         # If there ARE moving suitcases...
         else:
             # Reset the idle timer
@@ -553,27 +592,38 @@ def run_status_detector(video_path, min_area=800, max_area=25000, max_distance=6
             
             # If the average movement is strongly upward (negative Y on screen coordinates)...
             if avg_dy < -5:
-                status       = "LOADING"
-                status_color = (0, 255, 255)   # yellow
+                raw_status = "LOADING"
             # If the average movement is strongly downward (positive Y on screen coordinates)...
             elif avg_dy > 5:
-                status       = "UNLOADING"
-                status_color = (0, 165, 255)   # orange
+                raw_status = "UNLOADING"
             # If it's moving, but mostly sideways (no strong Y vector)...
             else:
                 idle_debounce_counter += 1
-                # If it's confused for 2 seconds, default back to IDLE
                 if idle_debounce_counter > fps * 2:
-                    status = "IDLE"
-                    status_color = (150, 150, 150)
+                    raw_status = "IDLE"
+                else:
+                    raw_status = status  # hold during debounce
+        
+        # Apply majority-vote smoothing over a 1-second window to prevent flicker
+        status_history.append(raw_status)
+        vote_counts = Counter(status_history)
+        status = vote_counts.most_common(1)[0][0]
+        
+        # Set status color based on the smoothed result
+        if status == "LOADING":
+            status_color = (0, 255, 255)   # yellow
+        elif status == "UNLOADING":
+            status_color = (0, 165, 255)   # orange
+        else:
+            status_color = (150, 150, 150)  # gray
 
         # Calculate the elapsed time of the video in standard format (HH:MM:SS.ms)
         video_secs = frame_count / fps
         ts_str = f"{int(video_secs//3600):02d}:{int((video_secs%3600)//60):02d}:{video_secs%60:05.2f}"
 
         # ── Event Logging Logic ──────────────────────────────────────────────────
-        # If the status just transitioned from IDLE to an active state...
-        if prev_status == "IDLE" and status in ("LOADING", "UNLOADING"):
+        # Log any meaningful status transition, not just IDLE → active
+        if status != prev_status and status != "IDLE":
             # Increment the event counter
             event_count += 1
             
