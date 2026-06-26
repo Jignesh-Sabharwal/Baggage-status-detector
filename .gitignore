@@ -1,0 +1,21 @@
+# Environments
+venv/
+env/
+.env
+
+# Media and Outputs
+videos/
+stabilized_videos/
+pipeline_output/
+*.mp4
+*.jpg
+*.png
+
+# Logs and Data
+*.csv
+*.log
+
+# System Files
+.DS_Store
+__pycache__/
+*.pyc
